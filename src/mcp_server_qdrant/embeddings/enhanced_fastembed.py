@@ -5,6 +5,7 @@ Enhanced FastEmbed provider that supports collection-specific models and dimensi
 import asyncio
 import os
 import sys
+import threading
 from typing import Dict, List, Optional
 from fastembed import TextEmbedding
 from fastembed.common.model_description import DenseModelDescription
@@ -30,6 +31,17 @@ class EnhancedFastEmbedProvider(EmbeddingProvider):
 
         # Check for CUDA support
         self.use_cuda = os.getenv("FASTEMBED_CUDA", "false").lower() == "true"
+
+        # One lock for every model: on CUDA, concurrent run() calls from the
+        # default thread pool into a shared ONNX Runtime session have been
+        # followed by Xid 31/13 MMU faults and "CUDA failure 700: an illegal
+        # memory access" (hal, 2026-10-07, 2026-12-17, 2026-12-21; each right
+        # after 4-6 simultaneous searches). After such a fault, every request
+        # on the process fails until a restart. All models share one GPU, so
+        # we serialize all inference there. CPU mode keeps parallel calls.
+        self._inference_lock: Optional[threading.Lock] = (
+            threading.Lock() if self.use_cuda else None
+        )
 
         # Initialize default model with GPU support if available
         try:
@@ -110,6 +122,13 @@ class EnhancedFastEmbedProvider(EmbeddingProvider):
 
         return self._model_cache[fastembed_model]
 
+    def _run_inference(self, fn):
+        """Run a synchronous embedding call, serialized when on CUDA."""
+        if self._inference_lock is None:
+            return fn()
+        with self._inference_lock:
+            return fn()
+
     async def embed_documents(
         self, documents: List[str], collection_name: Optional[str] = None
     ) -> List[List[float]]:
@@ -119,7 +138,9 @@ class EnhancedFastEmbedProvider(EmbeddingProvider):
         # Run in a thread pool since FastEmbed is synchronous
         loop = asyncio.get_event_loop()
         embeddings = await loop.run_in_executor(
-            None, lambda: list(model.passage_embed(documents))
+            None,
+            self._run_inference,
+            lambda: list(model.passage_embed(documents)),
         )
         return [embedding.tolist() for embedding in embeddings]
 
@@ -132,7 +153,9 @@ class EnhancedFastEmbedProvider(EmbeddingProvider):
         # Run in a thread pool since FastEmbed is synchronous
         loop = asyncio.get_event_loop()
         embeddings = await loop.run_in_executor(
-            None, lambda: list(model.query_embed([query]))
+            None,
+            self._run_inference,
+            lambda: list(model.query_embed([query])),
         )
         return embeddings[0].tolist()
 
